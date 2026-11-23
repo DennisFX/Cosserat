@@ -28,6 +28,7 @@ needleGeometryConfig = {'init_pos': [0., 0., 0.], 'tot_length': GeometryParams.t
                         'buildCollisionModel': 1, 'beamMass': PhysicsParams.mass}
 
 LAYER_ORDERS = {'soft-on-top': False, 'hard-on-top': True}
+GEL_SIDES = {'held': True, 'free': False}
 
 
 def layersFromEnvironment():
@@ -44,20 +45,62 @@ def layersFromEnvironment():
         FemParams.hardOnTop = LAYER_ORDERS[value]
 
 
+def sidesFromEnvironment():
+    """Set FemParams.holdSides from NEEDLE_GEL_SIDES (held or free), if it is set.
+
+    export NEEDLE_GEL_SIDES=held holds the gel's side faces as well as its bottom (the default,
+    free, holds the bottom only), without editing params.py.
+    """
+    value = os.environ.get('NEEDLE_GEL_SIDES', '').strip().lower()
+    if value:
+        if value not in GEL_SIDES:
+            raise ValueError(f'NEEDLE_GEL_SIDES={value}: use held or free')
+        FemParams.holdSides = GEL_SIDES[value]
+
+
+def perLayer(soft, hard):
+    """(upper, lower) gel layer's value of a property that is soft in the soft layer and hard
+    in the hard one, wherever they are. A uniform gel gets soft throughout."""
+    if layerBoundary(FemParams) is None:
+        return soft, soft
+    return (hard, soft) if FemParams.hardOnTop else (soft, hard)
+
+
 def layerFriction():
     """Friction per cm of shaft (scene units) in the upper and in the lower gel layer.
 
     Each layer gets its material's: frictionPerLength in the soft one, hardFrictionPerLength in
     the hard one, wherever they are. A uniform gel gets frictionPerLength throughout.
     """
-    soft, hard = ConstraintsParams.frictionPerLength, ConstraintsParams.hardFrictionPerLength
-    if layerBoundary(FemParams) is None:
-        return soft, soft
-    return (hard, soft) if FemParams.hardOnTop else (soft, hard)
+    return perLayer(ConstraintsParams.frictionPerLength, ConstraintsParams.hardFrictionPerLength)
+
+
+def layerPuncture():
+    """Puncture force (scene units, 0.01 N) of the upper and of the lower gel layer."""
+    return perLayer(ConstraintsParams.punctureForce, ConstraintsParams.hardPunctureForce)
+
+
+def layerCutting():
+    """Cutting force at the tip (scene units, 0.01 N) in the upper and in the lower layer."""
+    return perLayer(ConstraintsParams.cuttingForce, ConstraintsParams.hardCuttingForce)
+
+
+def describeTissue():
+    """Puncture and cutting forces, as text: 'puncture 0.7 then 2 N; cutting 0.2 then 0.6 N'."""
+    layered = layerBoundary(FemParams) is not None
+    parts = []
+    for name, (upper, lower) in (('puncture', layerPuncture()), ('cutting', layerCutting())):
+        if name == 'puncture' and layered and not ConstraintsParams.layerPuncture:
+            parts.append(f'puncture {upper / 100.0:g} N at the surface only')
+        elif layered:
+            parts.append(f'{name} {upper / 100.0:g} then {lower / 100.0:g} N')
+        else:
+            parts.append(f'{name} {upper / 100.0:g} N')
+    return '; '.join(parts)
 
 
 def describeScene(needle):
-    """What this scene built, for the console and for ROS's recordings: gel and needle."""
+    """What this scene built, for the console and for ROS's recordings: gel, tissue, needle."""
     upper, lower = layerFriction()
     boundary = layerBoundary(FemParams)
     soft, hard = FemParams.youngModulus / 10.0, FemParams.hardYoungModulus / 10.0  # kPa
@@ -70,17 +113,19 @@ def describeScene(needle):
             names, moduli = names[::-1], moduli[::-1]
         gel = (f'{names[0]} on top: {moduli[0]:g} kPa down to {depth:g} cm, {moduli[1]:g} kPa '
                f'below; shaft friction {upper / 100.0:g} then {lower / 100.0:g} N/cm')
+    gel += '; sides held' if FemParams.holdSides else '; held at the bottom only'
     try:  # rigid if the FixedProjectiveConstraint line below is in
         rigid = any(obj.getClassName() == 'FixedProjectiveConstraint'
                     for obj in needle.cosseratCoordinateNode.objects)
         kind = 'rigid' if rigid else 'flexible'
     except AttributeError:
         kind = 'unknown'
-    return {'gel': gel, 'needle': kind}
+    return {'gel': gel, 'tissue': describeTissue(), 'needle': kind}
 
 
 def createScene(rootNode):
     layersFromEnvironment()
+    sidesFromEnvironment()
 
     rootNode.addObject('RequiredPlugin', name='plugins', pluginName=[pluginList])
     rootNode.addObject('RequiredPlugin', name='Sofa.Component.Constraint.Projective')  # FixedProjectiveConstraint
@@ -161,8 +206,15 @@ def createScene(rootNode):
     # @info: Start controller node
     rosLink = rootNode.addObject(RosLink(name="rosLink"))  # Ctrl+W / Ctrl+R, see rosLink.py
 
-    rootNode.addObject(Animation(needle, conttactL, generic,
-                       constraintPointNode, rootNode, constraintPoinMo))
+    # Puncture: the gel surface at the top layer's force; with ConstraintsParams.layerPuncture
+    # the tip is held at the layer boundary until it pushes the lower layer's
+    upperPuncture, lowerPuncture = layerPuncture()
+    layerHold = ConstraintsParams.layerPuncture and layerBoundary(FemParams) is not None
+    animation = rootNode.addObject(Animation(
+        needle, conttactL, generic, constraintPointNode, rootNode, constraintPoinMo,
+        surfacePuncture=upperPuncture,
+        boundary=layerBoundary(FemParams) if layerHold else None,
+        lowerPuncture=lowerPuncture if layerHold else 0.0))
 
 
     distanceStatsNode.addObject(
@@ -175,13 +227,19 @@ def createScene(rootNode):
     # a friction per cm of shaft in each gel layer, each layer its material's (layerFriction).
     # ConstraintsParams.frictionPerLength and hardFrictionPerLength = 0 turn it off. See
     # shaftFriction.py.
+    # It also adds the tip's forces: cutting while the tip is at the front of the gel it has
+    # cut, and the puncture force at the layer boundary (from the needle controller) until the
+    # tip gets through.
     upperFriction, lowerFriction = layerFriction()
+    upperCutting, lowerCutting = layerCutting()
     rootNode.addObject(ShaftFriction(name="shaftFriction",
                                      constraint=distanceStatsNode.computeDistanceComponent,
                                      needlePoints=slidingPoint.slidingPointMO,
                                      gelPoints=constraintPointNode.constraintPointsMo,
                                      perLength=upperFriction, lowerPerLength=lowerFriction,
-                                     boundary=layerBoundary(FemParams)))
+                                     boundary=layerBoundary(FemParams),
+                                     cutting=upperCutting, lowerCutting=lowerCutting,
+                                     hold=animation.boundaryHold))
 
     # Must stay last: it looks up computeDistanceComponent by name, created just above
     wrenchMonitor = rootNode.addObject(WrenchMonitor(
@@ -198,8 +256,8 @@ def createScene(rootNode):
     # so the wrench it sends is the one computed this step. See gazeboCoupling.py. It also
     # tells ROS what this scene is (gel and needle), which ROS writes into its recordings.
     scene = describeScene(needle)
-    gel, kind = scene['gel'], scene['needle']
-    print(f'[gel] {gel}; {kind} needle', flush=True)
+    gel, tissue, kind = scene['gel'], scene['tissue'], scene['needle']
+    print(f'[gel] {gel}; {tissue}; {kind} needle', flush=True)
     rootNode.addObject(GazeboCoupling(name="gazeboCoupling", rosLink=rosLink,
                                       monitor=wrenchMonitor, needle=needle, sceneInfo=scene,
                                       maxForce=float('50'), maxTorque=float('50')))  # no cutoff

@@ -39,11 +39,14 @@ class FemParams:
     minVol: string = "16. -8. -5."
     maxVol: string = "40. 8. 5."
     mesh: string = "21 6 6"  # nodes along x (depth), y, z: 1.2 cm cells in depth, a plane at 2.4 cm
-    box: string = "39 -10 -10 41 10 10"
-    # box: string = ("39 -10 -10 41 10 10  "                         # bottom, x = 40
-    #             "15 -10 -10 41 -7 10  15 7 -10 41 10 10  "      # sides y = -8, y = 8
-    #             "15 -10 -10 41 10 -4  15 -10 4 41 10 10")       # sides z = -5, z = 5
-    
+    box: string = "39 -10 -10 41 10 10"  # held: the bottom face, x = 40
+    # False: the bottom only, and a sideways push bends the whole block. True: the four side
+    # faces are held too (createFemRegularGrid.sideBoxes), as a gel in a container; at c = 0
+    # the 15 mm sweep then went past SOFA's 50 N cutoff (the gel stiffer sideways than the
+    # arm). NEEDLE_GEL_SIDES=held or free in the environment sets it (see NeedleInsertion.py).
+    holdSides: bool = False
+
+
 @dataclass
 class ContactParams:
     contactDistance: float = 0.01
@@ -87,3 +90,18 @@ class ConstraintsParams:
     frictionPerLength: float = 20.0
     hardFrictionPerLength: float = 60.0
     frictionCoefficient: float = 0.0
+    # Puncture, per layer, in scene units (0.01 N): the needle punctures the gel surface when
+    # its contacts push the top layer's punctureForce, and with layerPuncture the tip is held
+    # at the layer boundary until it pushes the lower layer's (needleController.py). 70 is
+    # 0.7 N, a 2 mm needle in PVA (Jiang et al., J Biomech 2014); the hard layer's 2 N is three
+    # times that, as muscle against fat in the same paper. Placeholders.
+    punctureForce: float = 70.0
+    hardPunctureForce: float = 200.0
+    layerPuncture: bool = True
+    # Cutting at the tip, per layer, in scene units (0.01 N): added to the deepest gel point's
+    # friction while the tip is at the front of the gel it has cut in this insertion
+    # (shaftFriction.py). Placeholders, in the same 1 : 3 ratio as the friction; 0 turns it
+    # off. The model before 2026-11-23: punctureForce = hardPunctureForce = 300, cutting 0,
+    # layerPuncture False.
+    cuttingForce: float = 20.0
+    hardCuttingForce: float = 60.0

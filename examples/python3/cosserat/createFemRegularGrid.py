@@ -94,6 +94,32 @@ def lowerLayerBox(geometry):
     return ' '.join(f'{v:.9g}' for v in box)
 
 
+def sideBoxes(geometry):
+    """BoxROI boxes of the gel's four side faces (scene coordinates, as a string).
+
+    One box per face, from above the top surface to below the bottom, reaching half a cell
+    into the gel so that each takes that face's node plane only. Empty unless
+    geometry.holdSides.
+    """
+    if not getattr(geometry, 'holdSides', False):
+        return ''
+    lo = [float(v) for v in geometry.minVol.split()]
+    hi = [float(v) for v in geometry.maxVol.split()]
+    n = [int(v) for v in geometry.mesh.split()]
+    boxes = []
+    for axis in (1, 2):  # the y and the z faces
+        half = 0.5 * (hi[axis] - lo[axis]) / (n[axis] - 1)
+        for face, inner in ((lo[axis], lo[axis] + half), (hi[axis], hi[axis] - half)):
+            low = [lo[0] - 1.0, lo[1] - 1.0, lo[2] - 1.0]
+            high = [hi[0] + 1.0, hi[1] + 1.0, hi[2] + 1.0]
+            if face == lo[axis]:
+                high[axis] = inner
+            else:
+                low[axis] = inner
+            boxes.append(low + high)
+    return '  '.join(' '.join(f'{v:.9g}' for v in box) for box in boxes)
+
+
 def createFemCubeWithParams(parentNode, geometry):
     FemNode = parentNode.addChild("FemNode")
 
@@ -135,7 +161,9 @@ def createFemCubeWithParams(parentNode, geometry):
         youngModulus = '@youngModuli.outputValues'
     gelNode.addObject('TetrahedronFEMForceField', template='Vec3d', name='FEM', method='large',
                       poissonRatio=geometry.poissonRatio, youngModulus=youngModulus)
-    gelNode.addObject('BoxROI', name='ROI1', box=geometry.box, drawBoxes='true')
+    # Held: the bottom face (geometry.box), and the side faces with geometry.holdSides
+    held = ' '.join(b for b in (geometry.box, sideBoxes(geometry)) if b)
+    gelNode.addObject('BoxROI', name='ROI1', box=held, drawBoxes='true')
     gelNode.addObject('RestShapeSpringsForceField', points='@ROI1.indices', stiffness='1e12')
 
     surfaceNode = gelNode.addChild("surfaceNode")

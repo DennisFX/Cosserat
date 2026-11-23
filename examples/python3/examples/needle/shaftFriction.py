@@ -43,6 +43,21 @@ NeedleInsertion.layerFriction). lowerPerLength defaults to perLength, and bounda
 (one gel, perLength throughout). perLength and lowerPerLength both 0 leave `friction` alone
 (empty: no friction, unless frictionCoefficient is set). The limits used in the last step are
 in `limits` (scene units, one per gel point).
+
+Two forces at the tip go on top of the shaft's (Duriez et al., MICCAI 2009):
+
+- Cutting: cutting (lowerCutting in the lower layer, scene units, 0.01 N) is added to the
+  deepest gel point's limit while the tip is at the cutting front: within band (cm) of the
+  deepest it has reached in this insertion. So it resists the tip going into uncut gel, also
+  while the needle stands still there (the sweep), and is gone once the tip has backed off
+  more than band (the retraction). Switching it with the tip's speed instead made the force
+  chatter when the insertion stopped: the arm, at c = 0, pushed the tip on into uncut gel,
+  which switched it back on. The deepest point is up to constraintDistance behind the tip;
+  along the needle that gives the base the same force. A point added since the last step is
+  skipped for that step: it carries no force yet.
+- Puncture at the layer boundary: hold, a callable returning (gel point index, limit) or
+  None (needleController.Animation.boundaryHold), raises that point's limit to the puncture
+  force until the tip has pushed through.
 """
 import numpy as np
 import Sofa
@@ -59,15 +74,53 @@ class ShaftFriction(Sofa.Core.Controller):
         self.lowerPerLength = float(kwargs.get('lowerPerLength', self.perLength))
         boundary = kwargs.get('boundary')
         self.boundary = None if boundary is None else float(boundary)
+        self.cutting = float(kwargs.get('cutting', 0.0))
+        self.lowerCutting = float(kwargs.get('lowerCutting', self.cutting))
+        self.band = float(kwargs.get('band', 0.03))  # cm: 0.3 mm
+        self.hold = kwargs.get('hold')
         self.limits = np.zeros(0)
+        self.cutTo = None  # deepest scene x the tip has reached in this insertion
+        self.count = 0  # gel points a step ago
 
     def onAnimateBeginEvent(self, event):
-        if self.perLength <= 0.0 and self.lowerPerLength <= 0.0:
+        if (self.perLength <= 0.0 and self.lowerPerLength <= 0.0 and self.cutting <= 0.0
+                and self.lowerCutting <= 0.0 and self.hold is None):
             return
         upper, lower = self.shaftShares()
         self.limits = self.perLength * upper + self.lowerPerLength * lower
+        if self.limits.size:
+            self.addTipForces()
+        else:
+            self.cutTo = None  # out of the gel: the next insertion cuts afresh
+        self.count = self.limits.size
         # [0.0] rather than [] outside the gel: one value for all of no points
         self.constraint.friction.value = self.limits.tolist() if self.limits.size else [0.0]
+
+    def addTipForces(self):
+        """Add cutting to the deepest gel point and the boundary puncture to its holding one."""
+        needle = np.asarray(self.needlePoints.position.value, dtype=float).reshape(-1, 3)
+        gel = np.asarray(self.gelPoints.position.value, dtype=float).reshape(-1, 3)
+        tip = float(needle[-1][0])
+        self.cutTo = tip if self.cutTo is None else max(self.cutTo, tip)
+        atFront = tip >= self.cutTo - self.band
+        cutting = self.lowerCutting if self.inLower(tip) else self.cutting
+        if atFront and cutting > 0.0 and len(gel) == self.limits.size:
+            axis = needle[-1] - needle[0]
+            depth = (gel - needle[-1]) @ (axis / max(np.linalg.norm(axis), 1e-9))
+            onShaft = np.flatnonzero(depth <= 0.0)
+            # A point added since the last step carries no force yet: one more step on the one
+            # before it, or the force dips for a step every time a point is added
+            older = onShaft[onShaft < self.count]
+            onShaft = older if older.size and self.count < len(gel) else onShaft
+            if onShaft.size:
+                self.limits[onShaft[np.argmax(depth[onShaft])]] += cutting
+        held = self.hold() if self.hold is not None else None
+        if held is not None and 0 <= held[0] < self.limits.size:
+            self.limits[held[0]] = max(self.limits[held[0]], float(held[1]))
+
+    def inLower(self, x):
+        """Whether scene x is in the lower gel layer."""
+        return self.boundary is not None and x >= self.boundary
 
     def shaftShares(self):
         """Length of shaft in the gel each gel point stands for, in cm: (upper, lower layer)."""

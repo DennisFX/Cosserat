@@ -26,9 +26,21 @@ class Animation(Sofa.Core.Controller):
         self.contactListener = args[1]
         self.generic = args[2]
         self.entryPoint = []
-        # Puncture when the needle-gel contacts together push this hard: the solver's units,
-        # force * dt in 0.01 N, so 3 N at dt = 0.01
-        self.threshold = 3.0  # \lamba_1
+        # Puncture of the gel surface when the needle-gel contacts together push
+        # surfacePuncture, in scene units (0.01 N): 300 is 3 N. The solver's forces are
+        # force * dt, so the threshold below is that times dt.
+        self.surfacePuncture = float(kwargs.get('surfacePuncture', 300.0))
+        # Puncture at the layer boundary: once the tip reaches scene x = boundary, a gel point
+        # added at the tip holds it (its friction limit is lowerPuncture, see boundaryHold and
+        # shaftFriction.py) until the tip pushes that hard and slips past it. None or
+        # lowerPuncture 0: no puncture there.
+        boundary = kwargs.get('boundary')
+        self.boundary = None if boundary is None else float(boundary)
+        self.lowerPuncture = float(kwargs.get('lowerPuncture', 0.0))
+        self.holdIndex = None  # the gel point holding the tip at the boundary, if any
+        self.holdBehind = 0.0  # how far it was behind the tip when added, cm
+        self.lowerPunctured = False
+        self.slip = 0.02  # cm the tip moves past the holding point: punctured
         # Constraint lines per contact: FrictionContactConstraint with mu > 0 (as in
         # NeedleInsertion.py) gives the normal, then two tangential lines; 1 without friction
         self.linesPerContact = 3
@@ -53,9 +65,54 @@ class Animation(Sofa.Core.Controller):
         self.pointDepths = []
         return
 
+    def threshold(self):
+        """Surface puncture threshold in the solver's units, force * dt in 0.01 N."""
+        return self.surfacePuncture * self.rootNode.dt.value
+
     def tipX(self):
         """Scene x of the needle tip: how far it has gone along the insertion axis."""
         return float(self.needleSlidingState.position.array()[-1][0])
+
+    def behindTip(self, index):
+        """How far gel point index is behind the needle tip, along the needle, in cm."""
+        needle = np.asarray(self.needleSlidingState.position.array(), dtype=float)
+        axis = needle[-1] - needle[0]
+        axis = axis / max(np.linalg.norm(axis), 1e-9)
+        point = np.asarray(self.constraintPts.position.array()[index], dtype=float)
+        return float((needle[-1] - point) @ axis)
+
+    def boundaryHold(self):
+        """(gel point index, friction limit in scene units) holding the tip at the layer
+        boundary until it punctures the lower layer, or None. For shaftFriction.py."""
+        if self.holdIndex is None or self.lowerPunctured:
+            return None
+        return self.holdIndex, self.lowerPuncture
+
+    def checkBoundary(self, tip):
+        """Hold the tip where it reaches the layer boundary; puncture once it slips past.
+
+        Returns True when it added the holding point (the caller then adds no other this step).
+        """
+        if self.boundary is None or self.lowerPuncture <= 0.0:
+            return False
+        if self.holdIndex is not None and self.holdIndex >= len(self.pointDepths):
+            self.holdIndex = None  # removed on the way out
+        if self.holdIndex is None:
+            if not self.lowerPunctured and tip >= self.boundary:
+                self.pointManager.addNewPointToState()
+                self.pointDepths.append(tip)
+                self.holdIndex = len(self.pointDepths) - 1
+                # Added at the tip, so about 0; measured, so that only slipping counts
+                added = self.holdIndex < len(self.constraintPts.position.array())
+                self.holdBehind = self.behindTip(self.holdIndex) if added else 0.0
+                print(f"[needle] at the layer boundary, x = {tip:.2f}: held until "
+                      f"{0.01 * self.lowerPuncture:.2g} N", flush=True)
+                return True
+        elif (not self.lowerPunctured
+              and self.behindTip(self.holdIndex) - self.holdBehind > self.slip):
+            self.lowerPunctured = True
+            print(f"[needle] punctured the lower layer at x = {tip:.2f}", flush=True)
+        return False
 
     def contactNormals(self):
         """Normal force of each needle-gel contact, in the solver's units (force * dt).
@@ -72,6 +129,8 @@ class Animation(Sofa.Core.Controller):
         self.generic.computeConstraintForces.value = True
         self.tipForce = [0.0, 0.0, 0]
         self.pointDepths = []
+        self.holdIndex = None
+        self.lowerPunctured = False
 
     def onAnimateEndEvent(self, event):
         if self.contactListener.getContactPoints() and not self.inside:
@@ -80,7 +139,7 @@ class Animation(Sofa.Core.Controller):
             # between two), and the first contact alone then reaches the threshold only once
             # the needle pushes several times as hard.
             normals = self.contactNormals()
-            if normals.sum() > self.threshold:
+            if normals.sum() > self.threshold():
                 # 1. @Info: Save the entryPoint and contact force
                 vec = self.contactListener.getContactPoints()[0][1]
                 self.entryPoint = [vec[0], vec[1], vec[2]]
@@ -101,7 +160,7 @@ class Animation(Sofa.Core.Controller):
                 print(f"[needle] punctured at x = {self.pointDepths[0]:.2f}, {force:.2f} N on "
                       f"{np.count_nonzero(normals > 0)} contact(s)", flush=True)
 
-            elif self.tipForce[0] > self.threshold:
+            elif self.tipForce[0] > self.threshold():
                 pass
                 print(
                     "Please activate computeConstraintForces data field inside the GenericConstraint component"
@@ -120,6 +179,8 @@ class Animation(Sofa.Core.Controller):
                     return
                 tip, last = self.tipX(), self.pointDepths[-1]
                 step = ConstraintsParams.constraintDistance
+                if self.checkBoundary(tip):
+                    return
 
                 # Add constraint point when going forwards
                 if tip - last > step:
