@@ -96,7 +96,7 @@ class GazeboCoupling(Sofa.Core.Controller):
         # Safety cutoff on the wrench sent to Gazebo (after wrenchGain). The UR5's wrist joints
         # give way somewhere above ~100 N at the needle base.
         self.maxForce = kwargs.get('maxForce', 50.0)             # N
-        self.maxTorque = kwargs.get('maxTorque', 10.0)           # N.m
+        self.maxTorque = kwargs.get('maxTorque', 50.0)           # N.m
         self.frame = kwargs.get('frame', 'sofa_scene')           # TF frame of the SOFA scene
         self.staleAfter = kwargs.get('staleAfter', 1.0)          # s without a pose before warning
         # Lockstep with Gazebo's clock (see the top of this file)

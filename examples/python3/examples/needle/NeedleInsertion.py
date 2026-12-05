@@ -260,4 +260,4 @@ def createScene(rootNode):
     print(f'[gel] {gel}; {tissue}; {kind} needle', flush=True)
     rootNode.addObject(GazeboCoupling(name="gazeboCoupling", rosLink=rosLink,
                                       monitor=wrenchMonitor, needle=needle, sceneInfo=scene,
-                                      maxForce=float('50'), maxTorque=float('50')))  # no cutoff
+                                      maxForce=50.0, maxTorque=50.0))  # N, N.m: the wrench cutoff
